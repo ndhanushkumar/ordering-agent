@@ -15,18 +15,33 @@ from agents.orchestrator import create_orchestrator
 from utils.helpers import extract_response_text
 
 
-def handle_interrupt(interrupt_data) -> Command:
+def handle_interrupt(interrupts) -> Command:
     """
     Pause execution and ask the human to approve, edit, or reject a tool call.
-    Returns a Command to resume the graph.
+    Handles both Interrupt objects (LangGraph v1.1+ version="v2")
+    and raw dict/list interrupt data (legacy format).
     """
-    print("\n" + "="*50)
+    print("\n" + "=" * 50)
     print("⚠️  HUMAN APPROVAL REQUIRED")
-    print("="*50)
+    print("=" * 50)
 
-    for item in interrupt_data:
-        print(f"\n🔧 Tool     : {item.get('action')}")
-        print(f"📦 Arguments: {json.dumps(item.get('args', {}), indent=2)}")
+    for item in interrupts:
+        # Interrupt object (LangGraph v1.1+ version="v2") has .value attribute
+        if hasattr(item, "value"):
+            payload = item.value
+        else:
+            payload = item  # legacy dict format
+
+        # payload can be a list of tool call dicts or a single dict
+        tool_calls = payload if isinstance(payload, list) else [payload]
+
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                print(f"\n🔧 Tool     : {tc.get('action') or tc.get('name') or 'unknown'}")
+                args = tc.get("args") or tc.get("input") or {}
+                print(f"📦 Arguments: {json.dumps(args, indent=2)}")
+            else:
+                print(f"\n📋 Details  : {tc}")
 
     print("\nOptions:")
     print("  [A] Approve — proceed as-is")
@@ -55,6 +70,30 @@ def handle_interrupt(interrupt_data) -> Command:
             print("❌ Invalid choice — enter A, E, or R.")
 
 
+def _get_interrupts(result) -> list:
+    """
+    Extract interrupts from either:
+    - GraphOutput object (version="v2"): result.interrupts
+    - Legacy dict result: result["__interrupt__"]
+    """
+    # LangGraph v1.1+ version="v2" — GraphOutput object
+    if hasattr(result, "interrupts") and result.interrupts:
+        return list(result.interrupts)
+    # Legacy dict format
+    if isinstance(result, dict) and "__interrupt__" in result:
+        return result["__interrupt__"]
+    return []
+
+
+def _get_messages(result) -> list:
+    """Extract messages from either GraphOutput or legacy dict result."""
+    if hasattr(result, "value"):
+        return result.value.get("messages", [])
+    if isinstance(result, dict):
+        return result.get("messages", [])
+    return []
+
+
 async def main():
     print("🤖 Ordering Agent — Orchestrated System")
     print("=" * 45)
@@ -75,21 +114,20 @@ async def main():
             print("👋 Goodbye!")
             break
 
-        # First invocation with user message
         result = await orchestrator.ainvoke(
             {"messages": [HumanMessage(content=user_input)]},
             config=config,
         )
 
         # Handle interrupt loop — agent may pause multiple times
-        while "__interrupt__" in result:
-            interrupt_data = result["__interrupt__"]
-            command = handle_interrupt(interrupt_data)
-
-            # Resume with human decision
+        while True:
+            interrupts = _get_interrupts(result)
+            if not interrupts:
+                break
+            command = handle_interrupt(interrupts)
             result = await orchestrator.ainvoke(command, config=config)
 
-        messages = result.get("messages", [])
+        messages = _get_messages(result)
         response_text = extract_response_text(messages)
         print(f"\n🤖 Agent: {response_text or 'No response received.'}\n")
 

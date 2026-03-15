@@ -23,7 +23,38 @@ app = FastAPI(
 orchestrator = create_orchestrator()
 
 
-# ── Request / Response models ──────────────────────────────────────────────
+def _get_interrupts(result) -> list:
+    """Extract interrupts from GraphOutput (v2) or legacy dict."""
+    if hasattr(result, "interrupts") and result.interrupts:
+        return list(result.interrupts)
+    if isinstance(result, dict) and "__interrupt__" in result:
+        return result["__interrupt__"]
+    return []
+
+
+def _get_messages(result) -> list:
+    """Extract messages from GraphOutput (v2) or legacy dict."""
+    if hasattr(result, "value"):
+        return result.value.get("messages", [])
+    if isinstance(result, dict):
+        return result.get("messages", [])
+    return []
+
+
+def _serialize_interrupts(interrupts: list) -> list:
+    """Convert Interrupt objects to JSON-serializable dicts."""
+    result = []
+    for item in interrupts:
+        if hasattr(item, "value"):
+            result.append(item.value)
+        elif isinstance(item, dict):
+            result.append(item)
+        else:
+            result.append(str(item))
+    return result
+
+
+# ── Request / Response models ──────────────────────────────
 
 class QueryRequest(BaseModel):
     message: str
@@ -33,18 +64,18 @@ class QueryRequest(BaseModel):
 class QueryResponse(BaseModel):
     response: str
     conversation_id: str
-    interrupted: bool = False          # True if waiting for human approval
-    interrupt_data: Optional[list] = None  # Tool + args that need approval
+    interrupted: bool = False
+    interrupt_data: Optional[list] = None
 
 
 class ResumeRequest(BaseModel):
     conversation_id: str
     decision: Literal["approve", "edit", "reject"]
-    args: Optional[dict] = None        # for "edit" — new tool arguments
-    feedback: Optional[str] = None     # for "reject" — reason
+    args: Optional[dict] = None
+    feedback: Optional[str] = None
 
 
-# ── Endpoints ──────────────────────────────────────────────────────────────
+# ── Endpoints ──────────────────────────────────────────────
 
 @app.get("/")
 async def root():
@@ -63,16 +94,16 @@ async def query_agent(request: QueryRequest):
             config=config,
         )
 
-        # Check if agent paused for human approval
-        if "__interrupt__" in result:
+        interrupts = _get_interrupts(result)
+        if interrupts:
             return QueryResponse(
                 response="⚠️ Action requires your approval. Check `interrupt_data` and call `/resume`.",
                 conversation_id=thread_id,
                 interrupted=True,
-                interrupt_data=result["__interrupt__"],
+                interrupt_data=_serialize_interrupts(interrupts),
             )
 
-        messages = result.get("messages", [])
+        messages = _get_messages(result)
         response_text = extract_response_text(messages)
         return QueryResponse(
             response=response_text or "Unable to process request. Please try again.",
@@ -85,13 +116,7 @@ async def query_agent(request: QueryRequest):
 
 @app.post("/resume", response_model=QueryResponse)
 async def resume_agent(request: ResumeRequest):
-    """
-    Resume a paused agent after human review.
-
-    - decision=approve  → proceed with original tool call
-    - decision=edit     → proceed with modified args (pass `args`)
-    - decision=reject   → cancel the tool call (pass optional `feedback`)
-    """
+    """Resume a paused agent after human review."""
     config = {"configurable": {"thread_id": request.conversation_id}}
 
     if request.decision == "approve":
@@ -104,16 +129,16 @@ async def resume_agent(request: ResumeRequest):
     try:
         result = await orchestrator.ainvoke(command, config=config)
 
-        # Agent may interrupt again (e.g. approve order → now approve payment)
-        if "__interrupt__" in result:
+        interrupts = _get_interrupts(result)
+        if interrupts:
             return QueryResponse(
                 response="⚠️ Another action requires your approval. Check `interrupt_data` and call `/resume` again.",
                 conversation_id=request.conversation_id,
                 interrupted=True,
-                interrupt_data=result["__interrupt__"],
+                interrupt_data=_serialize_interrupts(interrupts),
             )
 
-        messages = result.get("messages", [])
+        messages = _get_messages(result)
         response_text = extract_response_text(messages)
         return QueryResponse(
             response=response_text or "Unable to process request. Please try again.",
