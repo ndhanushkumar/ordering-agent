@@ -4,6 +4,7 @@ Lazy-loads MCP tools asynchronously to avoid asyncio.run() conflicts at module i
 """
 
 import os
+from pathlib import Path
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from dotenv import load_dotenv
 
@@ -11,9 +12,13 @@ load_dotenv()
 
 _inventory_tools = None
 
-# Path configurable via .env — defaults to sibling directory
-MCP_PYTHON  = os.getenv("SAP_INVENTORY_MCP_PYTHON",  "../sap-inventory-mcp/venv/bin/python")
-MCP_SERVER  = os.getenv("SAP_INVENTORY_MCP_SERVER",  "../sap-inventory-mcp/server.py")
+# Resolve sibling directory relative to THIS file's location
+_THIS_DIR = Path(__file__).resolve().parent.parent.parent  # ordering-agent/../ = parent dir
+_DEFAULT_PYTHON = str(_THIS_DIR / "sap-inventory-mcp" / "venv" / "bin" / "python")
+_DEFAULT_SERVER = str(_THIS_DIR / "sap-inventory-mcp" / "server.py")
+
+MCP_PYTHON = os.getenv("SAP_INVENTORY_MCP_PYTHON", _DEFAULT_PYTHON)
+MCP_SERVER = os.getenv("SAP_INVENTORY_MCP_SERVER", _DEFAULT_SERVER)
 
 
 def _make_client() -> MultiServerMCPClient:
