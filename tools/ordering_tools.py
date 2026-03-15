@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from dotenv import load_dotenv
 
@@ -7,12 +6,15 @@ load_dotenv()
 
 _ordering_tools = None
 
-_THIS_DIR = Path(__file__).resolve().parent.parent.parent
-_DEFAULT_PYTHON = str(_THIS_DIR / "ordering-mcp" / "venv" / "bin" / "python")
-_DEFAULT_SERVER = str(_THIS_DIR / "ordering-mcp" / "server.py")
+MCP_PYTHON = os.getenv("ORDERING_MCP_PYTHON")
+MCP_SERVER = os.getenv("ORDERING_MCP_SERVER")
 
-MCP_PYTHON = os.getenv("ORDERING_MCP_PYTHON", _DEFAULT_PYTHON)
-MCP_SERVER = os.getenv("ORDERING_MCP_SERVER", _DEFAULT_SERVER)
+if not MCP_PYTHON or not MCP_SERVER:
+    raise EnvironmentError(
+        "Missing required .env variables:\n"
+        "  ORDERING_MCP_PYTHON=/path/to/ordering-mcp/venv/bin/python\n"
+        "  ORDERING_MCP_SERVER=/path/to/ordering-mcp/server.py"
+    )
 
 
 def _make_client() -> MultiServerMCPClient:
