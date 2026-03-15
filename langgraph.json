@@ -1,0 +1,9 @@
+{
+  "dependencies": [
+    "."
+  ],
+  "graphs": {
+    "ordering_agent": "./agents/orchestrator.py:create_orchestrator"
+  },
+  "env": ".env"
+}
