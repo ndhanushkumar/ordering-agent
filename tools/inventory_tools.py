@@ -3,21 +3,27 @@ Inventory tools for the Inventory Agent.
 Lazy-loads MCP tools asynchronously to avoid asyncio.run() conflicts at module import time.
 """
 
+import os
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from dotenv import load_dotenv
 
-_inventory_tools = None  # lazy cache
+load_dotenv()
+
+_inventory_tools = None
+
+# Path configurable via .env — defaults to sibling directory
+MCP_PYTHON  = os.getenv("SAP_INVENTORY_MCP_PYTHON",  "../sap-inventory-mcp/venv/bin/python")
+MCP_SERVER  = os.getenv("SAP_INVENTORY_MCP_SERVER",  "../sap-inventory-mcp/server.py")
 
 
 def _make_client() -> MultiServerMCPClient:
-    return MultiServerMCPClient(
-        {
-            "inventory_server": {
-                "transport": "stdio",
-                "command": "/Users/dhanush/Downloads/Dev_Projects/sap-inventory-mcp/venv/bin/python",
-                "args": ["/Users/dhanush/Downloads/Dev_Projects/sap-inventory-mcp/server.py"],
-            }
+    return MultiServerMCPClient({
+        "inventory_server": {
+            "transport": "stdio",
+            "command": MCP_PYTHON,
+            "args": [MCP_SERVER],
         }
-    )
+    })
 
 
 async def get_inventory_tools() -> list:
