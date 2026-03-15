@@ -11,11 +11,9 @@ def extract_response_text(messages: list) -> str:
     for msg in reversed(messages):
         content = getattr(msg, "content", "")
 
-        # content is a plain string
         if isinstance(content, str) and content.strip():
             return content.strip()
 
-        # content is a list of blocks e.g. [{"type": "text", "text": "..."}]
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "text":
@@ -24,3 +22,28 @@ def extract_response_text(messages: list) -> str:
                         return text
 
     return ""
+
+
+def is_tool_error(result: str) -> bool:
+    """Check if a tool response is an error JSON."""
+    import json
+    try:
+        data = json.loads(result)
+        return isinstance(data, dict) and data.get("error") is True
+    except Exception:
+        return False
+
+
+def friendly_error(result: str, tool_name: str) -> str:
+    """Convert a raw error JSON into a friendly message for the agent."""
+    import json
+    try:
+        data = json.loads(result)
+        if data.get("error"):
+            msg = data.get("message", "Unknown error")
+            code = data.get("status_code", "")
+            suffix = f" (HTTP {code})" if code else ""
+            return f"⚠️ {tool_name} failed: {msg}{suffix}"
+    except Exception:
+        pass
+    return result

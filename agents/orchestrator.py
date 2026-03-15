@@ -10,7 +10,7 @@ from config.setting import get_llm
 from agents.inventory_agent import create_inventory_agent
 from agents.cart_agent import create_cart_agent
 from agents.ordering_agent import create_ordering_agent
-from utils.helpers import extract_response_text
+from utils.helpers import extract_response_text, friendly_error, is_tool_error
 
 # Lazy caches — sub-agents created once on first call
 _inventory_agent = None
@@ -45,7 +45,10 @@ async def inventory_agent_tool(query: str) -> str:
     agent = await _get_inventory_agent()
     response = await agent.ainvoke({"messages": [("user", query)]})
     messages = response.get("messages", [])
-    return extract_response_text(messages) or "Unable to retrieve inventory info. Please try again."
+    result = extract_response_text(messages)
+    if is_tool_error(result):
+        return friendly_error(result, "inventory_agent")
+    return result or "Unable to retrieve inventory info. Please try again."
 
 
 @tool("cart_agent")
@@ -54,7 +57,10 @@ async def cart_agent_tool(query: str) -> str:
     agent = await _get_cart_agent()
     response = await agent.ainvoke({"messages": [("user", query)]})
     messages = response.get("messages", [])
-    return extract_response_text(messages) or "Unable to process cart request. Please try again."
+    result = extract_response_text(messages)
+    if is_tool_error(result):
+        return friendly_error(result, "cart_agent")
+    return result or "Unable to process cart request. Please try again."
 
 
 @tool("ordering_agent")
@@ -63,7 +69,10 @@ async def ordering_agent_tool(query: str) -> str:
     agent = await _get_ordering_agent()
     response = await agent.ainvoke({"messages": [("user", query)]})
     messages = response.get("messages", [])
-    return extract_response_text(messages) or "Unable to process order request. Please try again."
+    result = extract_response_text(messages)
+    if is_tool_error(result):
+        return friendly_error(result, "ordering_agent")
+    return result or "Unable to process order request. Please try again."
 
 
 def _load_prompt() -> str:
