@@ -2,9 +2,11 @@
 API Entry Point for the Ordering Agent System.
 Supports multi-turn memory, human-in-the-loop, and SSE streaming.
 
-Streaming endpoint: POST /query/stream
-Regular endpoint:   POST /query
-Resume endpoint:    POST /resume
+Endpoints:
+  POST /query/stream  → streaming SSE (recommended)
+  POST /query         → standard blocking response
+  POST /resume/stream → resume after HITL with streaming
+  POST /resume        → resume after HITL blocking
 """
 
 from fastapi import FastAPI, HTTPException
@@ -48,20 +50,140 @@ def _get_messages(result) -> list:
 
 
 def _serialize_interrupts(interrupts: list) -> list:
-    result = []
+    out = []
     for item in interrupts:
         if hasattr(item, "value"):
-            result.append(item.value)
+            out.append(item.value)
         elif isinstance(item, dict):
-            result.append(item)
+            out.append(item)
         else:
-            result.append(str(item))
-    return result
+            out.append(str(item))
+    return out
 
 
 def _sse(event: str, data: dict) -> str:
-    """Format a Server-Sent Event string."""
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def _extract_token(chunk) -> str:
+    """Extract text token from AIMessageChunk — handles str and list content."""
+    token = ""
+    if isinstance(chunk.content, str):
+        token = chunk.content
+    elif isinstance(chunk.content, list):
+        for block in chunk.content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                token += block.get("text", "")
+    return token
+
+
+# ── SSE Stream Generator ───────────────────────────────────
+
+async def _stream_agent(input_data, config: dict) -> AsyncGenerator[str, None]:
+    """
+    Stream using astream() with stream_mode=["messages", "updates"].
+
+    - "messages" mode  → surfaces LLM tokens in real time
+    - "updates" mode   → surfaces node updates AND __interrupt__ signals
+
+    SSE Events:
+      status    → agent/tool activity
+      token     → LLM token chunk
+      interrupt → HITL approval needed — call /resume
+      done      → final response
+      error     → something went wrong
+    """
+    thread_id = config["configurable"]["thread_id"]
+
+    try:
+        async for chunk in orchestrator.astream(
+            input_data,
+            config=config,
+            stream_mode=["messages", "updates"],
+            subgraphs=True,
+        ):
+            # chunk is a StreamPart with "type", "data", "ns"
+            chunk_type = chunk.get("type") if isinstance(chunk, dict) else getattr(chunk, "type", None)
+            chunk_data = chunk.get("data") if isinstance(chunk, dict) else getattr(chunk, "data", None)
+            chunk_ns   = chunk.get("ns",   []) if isinstance(chunk, dict) else getattr(chunk, "ns",   [])
+
+            if chunk_data is None:
+                # Older LangGraph — chunk is a tuple (stream_mode, data)
+                if isinstance(chunk, tuple) and len(chunk) == 2:
+                    chunk_type, chunk_data = chunk
+                else:
+                    continue
+
+            # ── Token streaming (messages mode) ──────────
+            if chunk_type == "messages":
+                msg = chunk_data[0] if isinstance(chunk_data, tuple) else chunk_data
+                if isinstance(msg, AIMessageChunk):
+                    token = _extract_token(msg)
+                    if token:
+                        yield _sse("token", {"token": token})
+
+            # ── Node updates + interrupt detection ────────
+            elif chunk_type == "updates":
+                data = chunk_data if isinstance(chunk_data, dict) else {}
+
+                # ── Interrupt detected ─────────────────
+                if "__interrupt__" in data:
+                    raw_interrupts = data["__interrupt__"]
+                    serialized = _serialize_interrupts(
+                        raw_interrupts if isinstance(raw_interrupts, list) else [raw_interrupts]
+                    )
+                    yield _sse("interrupt", {
+                        "message": "⚠️ Action requires your approval. Call POST /resume with your decision.",
+                        "conversation_id": thread_id,
+                        "interrupt_data": serialized,
+                    })
+                    return  # stop streaming — wait for resume
+
+                # ── Status: which node/agent ran ───────
+                for node_name in data.keys():
+                    if node_name.startswith("__"):
+                        continue
+                    label = node_name.replace("_tool", "").replace("_", " ").title()
+                    yield _sse("status", {
+                        "type": "node_update",
+                        "node": node_name,
+                        "message": f"✅ {label} completed"
+                    })
+
+        # ── Stream ended normally — emit done ─────────────
+        # Get final state from checkpointer
+        final = await orchestrator.ainvoke(
+            None,  # no new input — just get current state
+            config=config,
+        ) if False else await orchestrator.aget_state(config)
+
+        # aget_state returns StateSnapshot
+        if hasattr(final, "values"):
+            messages = final.values.get("messages", [])
+            next_step = final.next
+
+            # If graph is still waiting (interrupt state)
+            if next_step and "__interrupt__" in str(final.tasks):
+                interrupts = []
+                for task in final.tasks:
+                    if hasattr(task, "interrupts"):
+                        interrupts.extend(task.interrupts)
+                if interrupts:
+                    yield _sse("interrupt", {
+                        "message": "⚠️ Action requires your approval. Call POST /resume with your decision.",
+                        "conversation_id": thread_id,
+                        "interrupt_data": _serialize_interrupts(interrupts),
+                    })
+                    return
+
+            response_text = extract_response_text(messages)
+            yield _sse("done", {
+                "response": response_text or "No response received.",
+                "conversation_id": thread_id,
+            })
+
+    except Exception as e:
+        yield _sse("error", {"message": str(e)})
 
 
 # ── Request / Response models ──────────────────────────────
@@ -85,111 +207,6 @@ class ResumeRequest(BaseModel):
     feedback: Optional[str] = None
 
 
-# ── SSE Stream Generator ───────────────────────────────────
-
-async def _stream_agent(
-    input_data,
-    config: dict,
-) -> AsyncGenerator[str, None]:
-    """
-    Stream agent execution as SSE events:
-
-    event: status   → reasoning steps (which agent/tool is running)
-    event: token    → LLM response tokens as they're generated
-    event: done     → final complete response
-    event: interrupt → human approval required
-    event: error    → something went wrong
-    """
-    try:
-        async for event in orchestrator.astream_events(
-            input_data,
-            config=config,
-            version="v2",
-        ):
-            kind = event.get("event")
-            name = event.get("name", "")
-            data = event.get("data", {})
-
-            # ── Reasoning / status updates ──────────────────
-            # Show which agent or tool is being called
-            if kind == "on_chain_start" and name in (
-                "inventory_agent", "cart_agent", "ordering_agent",
-                "inventory_agent_tool", "cart_agent_tool", "ordering_agent_tool",
-            ):
-                yield _sse("status", {
-                    "type": "agent_start",
-                    "agent": name,
-                    "message": f"🔄 Calling {name.replace('_', ' ').title()}..."
-                })
-
-            elif kind == "on_tool_start":
-                tool_name = name or data.get("input", {})
-                yield _sse("status", {
-                    "type": "tool_start",
-                    "tool": tool_name,
-                    "message": f"🔧 Using tool: {tool_name}"
-                })
-
-            elif kind == "on_tool_end":
-                yield _sse("status", {
-                    "type": "tool_end",
-                    "tool": name,
-                    "message": f"✅ Tool {name} completed"
-                })
-
-            # ── LLM token streaming ──────────────────────────
-            elif kind == "on_chat_model_stream":
-                chunk = data.get("chunk")
-                if chunk and isinstance(chunk, AIMessageChunk):
-                    token = ""
-                    # Handle str content
-                    if isinstance(chunk.content, str) and chunk.content:
-                        token = chunk.content
-                    # Handle list content (Gemini/Anthropic tool blocks)
-                    elif isinstance(chunk.content, list):
-                        for block in chunk.content:
-                            if isinstance(block, dict) and block.get("type") == "text":
-                                token += block.get("text", "")
-                    if token:
-                        yield _sse("token", {"token": token})
-
-            # ── Interrupt (HITL) ─────────────────────────────
-            elif kind == "on_chain_end":
-                output = data.get("output", {})
-                interrupts = []
-                if hasattr(output, "interrupts"):
-                    interrupts = list(output.interrupts)
-                elif isinstance(output, dict) and "__interrupt__" in output:
-                    interrupts = output["__interrupt__"]
-
-                if interrupts:
-                    yield _sse("interrupt", {
-                        "message": "⚠️ Action requires your approval.",
-                        "interrupt_data": _serialize_interrupts(interrupts),
-                    })
-                    return
-
-        # ── Final complete response ──────────────────────────
-        # After all events, invoke once more to get final state
-        final = await orchestrator.ainvoke(input_data, config=config)
-        interrupts = _get_interrupts(final)
-        if interrupts:
-            yield _sse("interrupt", {
-                "message": "⚠️ Action requires your approval.",
-                "interrupt_data": _serialize_interrupts(interrupts),
-            })
-        else:
-            messages = _get_messages(final)
-            response_text = extract_response_text(messages)
-            yield _sse("done", {
-                "response": response_text or "No response received.",
-                "conversation_id": config["configurable"]["thread_id"],
-            })
-
-    except Exception as e:
-        yield _sse("error", {"message": str(e)})
-
-
 # ── Endpoints ──────────────────────────────────────────────
 
 @app.get("/")
@@ -200,21 +217,19 @@ async def root():
 @app.post("/query/stream")
 async def query_stream(request: QueryRequest):
     """
-    Stream agent response as Server-Sent Events (SSE).
+    Stream agent response as Server-Sent Events.
 
-    Events emitted:
-    - status  → agent/tool activity (reasoning steps)
-    - token   → LLM response tokens in real-time
-    - done    → final complete response
-    - interrupt → human approval required (call /resume)
-    - error   → something went wrong
+    SSE Events:
+      status    → agent/tool activity (reasoning steps)
+      token     → LLM tokens in real-time
+      done      → final complete response
+      interrupt → HITL approval needed (call /resume)
+      error     → something went wrong
 
-    Test in Postman:
-    - Set method to POST, URL to /query/stream
-    - In Tests tab, observe the streamed events
-    - Or use curl: curl -X POST http://localhost:8000/query/stream \\
-        -H "Content-Type: application/json" \\
-        -d '{"message": "What products do you have?"}' \\
+    curl test:
+      curl -X POST http://localhost:8000/query/stream
+        -H "Content-Type: application/json"
+        -d '{"message": "What products do you have?"}'
         --no-buffer
     """
     thread_id = request.conversation_id or str(uuid.uuid4())
@@ -237,11 +252,7 @@ async def query_stream(request: QueryRequest):
 
 @app.post("/query", response_model=QueryResponse)
 async def query_agent(request: QueryRequest):
-    """
-    Standard (non-streaming) query endpoint.
-    Returns full response after agent completes.
-    Use /query/stream for real-time updates.
-    """
+    """Standard blocking query — returns full response after completion."""
     thread_id = request.conversation_id or str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
 
@@ -250,7 +261,6 @@ async def query_agent(request: QueryRequest):
             {"messages": [HumanMessage(content=request.message)]},
             config=config,
         )
-
         interrupts = _get_interrupts(result)
         if interrupts:
             return QueryResponse(
@@ -259,56 +269,18 @@ async def query_agent(request: QueryRequest):
                 interrupted=True,
                 interrupt_data=_serialize_interrupts(interrupts),
             )
-
         messages = _get_messages(result)
-        response_text = extract_response_text(messages)
         return QueryResponse(
-            response=response_text or "Unable to process request. Please try again.",
+            response=extract_response_text(messages) or "Unable to process request.",
             conversation_id=thread_id,
         )
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/resume", response_model=QueryResponse)
-async def resume_agent(request: ResumeRequest):
-    """Resume a paused agent after human approval."""
-    config = {"configurable": {"thread_id": request.conversation_id}}
-
-    if request.decision == "approve":
-        command = Command(resume={"decisions": [{"type": "approve"}]})
-    elif request.decision == "edit":
-        command = Command(resume={"decisions": [{"type": "edit", "args": request.args or {}}]})
-    else:
-        command = Command(resume={"decisions": [{"type": "reject", "feedback": request.feedback or "Rejected by user"}]})
-
-    try:
-        result = await orchestrator.ainvoke(command, config=config)
-
-        interrupts = _get_interrupts(result)
-        if interrupts:
-            return QueryResponse(
-                response="⚠️ Another action requires your approval.",
-                conversation_id=request.conversation_id,
-                interrupted=True,
-                interrupt_data=_serialize_interrupts(interrupts),
-            )
-
-        messages = _get_messages(result)
-        response_text = extract_response_text(messages)
-        return QueryResponse(
-            response=response_text or "Unable to process request. Please try again.",
-            conversation_id=request.conversation_id,
-        )
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/resume/stream")
 async def resume_stream(request: ResumeRequest):
-    """Resume a paused agent with streaming response."""
+    """Resume a paused agent with streaming SSE response."""
     config = {"configurable": {"thread_id": request.conversation_id}}
 
     if request.decision == "approve":
@@ -327,6 +299,37 @@ async def resume_stream(request: ResumeRequest):
             "Connection": "keep-alive",
         }
     )
+
+
+@app.post("/resume", response_model=QueryResponse)
+async def resume_agent(request: ResumeRequest):
+    """Resume a paused agent — blocking response."""
+    config = {"configurable": {"thread_id": request.conversation_id}}
+
+    if request.decision == "approve":
+        command = Command(resume={"decisions": [{"type": "approve"}]})
+    elif request.decision == "edit":
+        command = Command(resume={"decisions": [{"type": "edit", "args": request.args or {}}]})
+    else:
+        command = Command(resume={"decisions": [{"type": "reject", "feedback": request.feedback or "Rejected by user"}]})
+
+    try:
+        result = await orchestrator.ainvoke(command, config=config)
+        interrupts = _get_interrupts(result)
+        if interrupts:
+            return QueryResponse(
+                response="⚠️ Another action requires your approval.",
+                conversation_id=request.conversation_id,
+                interrupted=True,
+                interrupt_data=_serialize_interrupts(interrupts),
+            )
+        messages = _get_messages(result)
+        return QueryResponse(
+            response=extract_response_text(messages) or "Unable to process request.",
+            conversation_id=request.conversation_id,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/health")
