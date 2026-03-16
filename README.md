@@ -114,6 +114,7 @@ curl -X POST http://localhost:8000/resume \
 - **Human-in-the-loop** — Approval gates on order placement and payment
 - **Conversation memory** — Thread-based persistence via LangGraph checkpointer
 - **Multi-turn support** — Pass `conversation_id` to continue conversations
+- **Policy RAG** — Local FAISS retrieval over `knowledge/*.md` for shipping/return/refund/payment FAQs
 
 ## Environment Variables
 

@@ -1,0 +1,24 @@
+{
+  "files": [
+    {
+      "name": "payment-faq.md",
+      "size": 1130,
+      "mtime_ns": 1773689566448760022
+    },
+    {
+      "name": "refund-policy.md",
+      "size": 2025,
+      "mtime_ns": 1773689548988797315
+    },
+    {
+      "name": "return-policy.md",
+      "size": 1529,
+      "mtime_ns": 1773689535119214103
+    },
+    {
+      "name": "shipping-policy.md",
+      "size": 1260,
+      "mtime_ns": 1773689557831479070
+    }
+  ]
+}
